@@ -12,6 +12,24 @@ st.set_page_config(
     layout="wide"
 )
 
+
+# ==============================================================================
+# HELPER UTILITIES
+# ==============================================================================
+def to_utc_timestamp(dt) -> pd.Timestamp:
+    """Pastikan datetime dari slider selalu bertipe UTC tz-aware."""
+    ts = pd.Timestamp(dt)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def build_ordered_options(series: pd.Series, preferred_order: list[str]) -> list[str]:
+    """Pertahankan urutan kategori standar tanpa membuang kategori baru di luar daftar."""
+    unique_vals = series.dropna().unique().tolist()
+    ordered = [c for c in preferred_order if c in unique_vals]
+    extras = sorted(c for c in unique_vals if c not in preferred_order)
+    return ordered + extras
+
+
 # ==============================================================================
 # KONEKSI DATABASE & CACHING (SUPABASE SESSION POOLER)
 # ==============================================================================
@@ -25,9 +43,18 @@ def get_connection():
         sslmode="require"
     )
 
-@st.cache_data(ttl=300)
-def load_fact_data():
+
+def run_query(query: str) -> pd.DataFrame:
+    """Eksekusi query dengan jaminan koneksi selalu ditutup meski terjadi error."""
     conn = get_connection()
+    try:
+        return pd.read_sql(query, conn)
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=300)
+def load_fact_data() -> pd.DataFrame:
     query = """
         SELECT
             event_id, event_time_utc, utc_date, utc_hour, day_of_week,
@@ -37,27 +64,61 @@ def load_fact_data():
         FROM earthquakes_fact
         ORDER BY event_time_utc DESC;
     """
-    df = pd.read_sql(query, conn)
-    conn.close()
+    df = run_query(query)
+    if df.empty:
+        return df
+
     df["event_time_utc"] = pd.to_datetime(df["event_time_utc"], utc=True)
+    df["utc_date"] = pd.to_datetime(df["utc_date"]).dt.date
+    df["magnitude"] = pd.to_numeric(df["magnitude"], errors="coerce")
+    df["depth_km"] = pd.to_numeric(df["depth_km"], errors="coerce")
+    df["tsunami"] = df["tsunami"].fillna(0).astype(int)
+
+    # Normalisasi kolom nullable agar baris dengan NULL tidak terbuang oleh filter
+    df["alert_level"] = df["alert_level"].fillna("None").replace("", "None")
+    df["event_type"] = df["event_type"].fillna("Unknown").replace("", "Unknown")
+    df["country_region"] = df["country_region"].fillna("Unknown").replace("", "Unknown")
+    df["magnitude_category"] = df["magnitude_category"].fillna("Unknown").replace("", "Unknown")
+    df["depth_category"] = df["depth_category"].fillna("Unknown").replace("", "Unknown")
     return df
 
+
 @st.cache_data(ttl=300)
-def load_audit_data():
-    conn = get_connection()
+def load_audit_data() -> pd.DataFrame:
     query = """
         SELECT
             run_id, window_start_utc, window_end_utc,
             raw_count, clean_count, rejected_count,
-            execution_duration_sec, status, executed_at_utc
+            execution_duration_sec, status, error_message, executed_at_utc
         FROM pipeline_run_audit
         ORDER BY executed_at_utc DESC;
     """
-    df = pd.read_sql(query, conn)
-    conn.close()
-    return df
+    return run_query(query)
 
-# Load data
+
+@st.cache_data(ttl=300)
+def load_quarantine_data() -> pd.DataFrame:
+    query = """
+        SELECT
+            quarantine_id, run_id, event_id, event_time_raw,
+            magnitude_raw, depth_raw, latitude_raw, longitude_raw,
+            place_raw, rejection_reason, quarantined_at_utc
+        FROM earthquakes_quarantine
+        ORDER BY quarantined_at_utc DESC
+        LIMIT 500;
+    """
+    return run_query(query)
+
+
+# ==============================================================================
+# SIDEBAR REFRESH & LOAD DATA
+# ==============================================================================
+st.sidebar.header("🔎 Filter Analitik")
+
+if st.sidebar.button("🔄 Refresh Data dari Supabase", use_container_width=True):
+    st.cache_data.clear()
+    st.rerun()
+
 try:
     df_fact = load_fact_data()
     df_audit = load_audit_data()
@@ -65,29 +126,37 @@ except Exception as e:
     st.error(f"Gagal terhubung ke Supabase: {e}")
     st.stop()
 
+try:
+    df_quarantine = load_quarantine_data()
+except Exception:
+    df_quarantine = pd.DataFrame()
+
 if df_fact.empty:
     st.warning("Tabel earthquakes_fact masih kosong. Jalankan pipeline ETL Colab terlebih dahulu.")
     st.stop()
 
+
 # ==============================================================================
 # SIDEBAR: RICH INTERACTIVE FILTERS
 # ==============================================================================
-st.sidebar.header("🔎 Filter Analitik")
-
-# 1. UTC Date / Time Range Filter
+# 1. UTC Date / Time Range Filter (aman jika hanya 1 data / min == max)
 min_dt = df_fact["event_time_utc"].min().to_pydatetime()
 max_dt = df_fact["event_time_utc"].max().to_pydatetime()
 
-date_range = st.sidebar.slider(
-    "Rentang Waktu (UTC)",
-    min_value=min_dt,
-    max_value=max_dt,
-    value=(min_dt, max_dt),
-    format="YYYY-MM-DD HH:mm"
-)
+if min_dt < max_dt:
+    date_range = st.sidebar.slider(
+        "Rentang Waktu (UTC)",
+        min_value=min_dt,
+        max_value=max_dt,
+        value=(min_dt, max_dt),
+        format="YYYY-MM-DD HH:mm"
+    )
+else:
+    st.sidebar.caption(f"Rentang Waktu (UTC): {min_dt.strftime('%Y-%m-%d %H:%M')} (tunggal)")
+    date_range = (min_dt, max_dt)
 
 # 2. Country / Region Filter (Searchable Multi-select)
-all_regions = sorted(df_fact["country_region"].dropna().unique().tolist())
+all_regions = sorted(df_fact["country_region"].unique().tolist())
 selected_regions = st.sidebar.multiselect(
     "Negara / Wilayah (Kosong = Semua)",
     options=all_regions,
@@ -95,16 +164,25 @@ selected_regions = st.sidebar.multiselect(
 )
 
 # 3. Magnitude Filters (Slider + Category)
-min_mag, max_mag = float(df_fact["magnitude"].min()), float(df_fact["magnitude"].max())
-mag_range = st.sidebar.slider(
-    "Rentang Magnitudo",
-    min_value=min_mag,
-    max_value=max_mag,
-    value=(min_mag, max_mag),
-    step=0.1
+min_mag = float(df_fact["magnitude"].min())
+max_mag = float(df_fact["magnitude"].max())
+
+if min_mag < max_mag:
+    mag_range = st.sidebar.slider(
+        "Rentang Magnitudo",
+        min_value=min_mag,
+        max_value=max_mag,
+        value=(min_mag, max_mag),
+        step=0.1
+    )
+else:
+    st.sidebar.caption(f"Magnitudo: {min_mag:.1f} (tunggal)")
+    mag_range = (min_mag, max_mag)
+
+avail_mag_cats = build_ordered_options(
+    df_fact["magnitude_category"],
+    ["Minor", "Light", "Moderate", "Strong", "Major", "Great"]
 )
-all_mag_cats = ["Minor", "Light", "Moderate", "Strong"]
-avail_mag_cats = [c for c in all_mag_cats if c in df_fact["magnitude_category"].unique()]
 selected_mag_cats = st.sidebar.multiselect(
     "Kategori Magnitudo",
     options=avail_mag_cats,
@@ -112,16 +190,25 @@ selected_mag_cats = st.sidebar.multiselect(
 )
 
 # 4. Depth Filters (Slider + Category)
-min_depth, max_depth = float(df_fact["depth_km"].min()), float(df_fact["depth_km"].max())
-depth_range = st.sidebar.slider(
-    "Rentang Kedalaman (km)",
-    min_value=min_depth,
-    max_value=max_depth,
-    value=(min_depth, max_depth),
-    step=1.0
+min_depth = float(df_fact["depth_km"].min())
+max_depth = float(df_fact["depth_km"].max())
+
+if min_depth < max_depth:
+    depth_range = st.sidebar.slider(
+        "Rentang Kedalaman (km)",
+        min_value=min_depth,
+        max_value=max_depth,
+        value=(min_depth, max_depth),
+        step=1.0
+    )
+else:
+    st.sidebar.caption(f"Kedalaman: {min_depth:.1f} km (tunggal)")
+    depth_range = (min_depth, max_depth)
+
+avail_depth_cats = build_ordered_options(
+    df_fact["depth_category"],
+    ["Shallow", "Intermediate", "Deep"]
 )
-all_depth_cats = ["Shallow", "Intermediate", "Deep"]
-avail_depth_cats = [c for c in all_depth_cats if c in df_fact["depth_category"].unique()]
 selected_depth_cats = st.sidebar.multiselect(
     "Zona Kedalaman",
     options=avail_depth_cats,
@@ -137,24 +224,30 @@ tsunami_opt = st.sidebar.selectbox(
     options=["Semua", "Hanya Tsunami (1)", "Non-Tsunami (0)"]
 )
 
-all_alerts = sorted(df_fact["alert_level"].dropna().unique().tolist())
+all_alerts = build_ordered_options(
+    df_fact["alert_level"],
+    ["None", "green", "yellow", "orange", "red"]
+)
 selected_alerts = st.sidebar.multiselect(
     "Alert Level",
     options=all_alerts,
     default=all_alerts
 )
 
-all_types = sorted(df_fact["event_type"].dropna().unique().tolist())
+all_types = sorted(df_fact["event_type"].unique().tolist())
 selected_types = st.sidebar.multiselect(
     "Tipe Kejadian (Event Type)",
     options=all_types,
     default=all_types
 )
 
-# Terapkan seluruh filter
+# Terapkan seluruh filter dengan perbandingan UTC yang konsisten
+start_ts = to_utc_timestamp(date_range[0])
+end_ts = to_utc_timestamp(date_range[1])
+
 mask = (
-    (df_fact["event_time_utc"] >= pd.Timestamp(date_range[0])) &
-    (df_fact["event_time_utc"] <= pd.Timestamp(date_range[1])) &
+    (df_fact["event_time_utc"] >= start_ts) &
+    (df_fact["event_time_utc"] <= end_ts) &
     (df_fact["magnitude"] >= mag_range[0]) &
     (df_fact["magnitude"] <= mag_range[1]) &
     (df_fact["magnitude_category"].isin(selected_mag_cats)) &
@@ -174,6 +267,7 @@ elif tsunami_opt == "Non-Tsunami (0)":
     mask &= (df_fact["tsunami"] == 0)
 
 df_filtered = df_fact[mask].copy()
+
 
 # ==============================================================================
 # HEADER & KPI SUMMARY CARDS (FILTERED VS TOTAL DATABASE)
@@ -196,6 +290,7 @@ c5.metric("Peringatan Tsunami", f"{tsunami_cnt:,}")
 
 st.markdown("---")
 
+
 # ==============================================================================
 # MULTI-VIEW TABS
 # ==============================================================================
@@ -211,15 +306,23 @@ with tab1:
         st.info("Tidak ada data yang cocok dengan kombinasi filter saat ini.")
     else:
         # Time-Series Trend (UTC Daily)
-        df_daily = df_filtered.groupby("utc_date").agg(
-            event_count=("event_id", "count"),
-            avg_mag=("magnitude", "mean")
-        ).reset_index()
+        df_daily = (
+            df_filtered.groupby("utc_date", as_index=False)
+            .agg(
+                event_count=("event_id", "count"),
+                avg_mag=("magnitude", "mean")
+            )
+            .sort_values("utc_date")
+        )
 
         fig_trend = px.line(
-            df_daily, x="utc_date", y="event_count", markers=True,
+            df_daily,
+            x="utc_date",
+            y="event_count",
+            markers=True,
             title="Tren Jumlah Kejadian Harian (UTC)",
-            labels={"utc_date": "Tanggal (UTC)", "event_count": "Jumlah Kejadian"}
+            labels={"utc_date": "Tanggal (UTC)", "event_count": "Jumlah Kejadian"},
+            hover_data={"avg_mag": ":.2f"}
         )
         st.plotly_chart(fig_trend, use_container_width=True)
 
@@ -227,7 +330,11 @@ with tab1:
         col_a, col_b = st.columns(2)
         with col_a:
             fig_mag = px.histogram(
-                df_filtered, x="magnitude", color="magnitude_category", nbins=30,
+                df_filtered,
+                x="magnitude",
+                color="magnitude_category",
+                category_orders={"magnitude_category": avail_mag_cats},
+                nbins=30,
                 title="Distribusi Magnitudo",
                 labels={"magnitude": "Magnitudo", "magnitude_category": "Kategori"}
             )
@@ -235,7 +342,11 @@ with tab1:
 
         with col_b:
             fig_depth = px.box(
-                df_filtered, x="depth_category", y="depth_km", color="depth_category",
+                df_filtered,
+                x="depth_category",
+                y="depth_km",
+                color="depth_category",
+                category_orders={"depth_category": avail_depth_cats},
                 title="Distribusi Kedalaman per Zona (km)",
                 labels={"depth_category": "Zona Kedalaman", "depth_km": "Kedalaman (km)"}
             )
@@ -250,7 +361,10 @@ with tab1:
             .head(15)
         )
         fig_reg = px.bar(
-            top_regions, x="event_count", y="country_region", orientation="h",
+            top_regions,
+            x="event_count",
+            y="country_region",
+            orientation="h",
             title="Top 15 Wilayah / Negara Terdampak",
             labels={"event_count": "Jumlah Kejadian", "country_region": "Wilayah"}
         )
@@ -258,11 +372,11 @@ with tab1:
         st.plotly_chart(fig_reg, use_container_width=True)
 
 with tab2:
-    if df_filtered.empty:
+    df_map = df_filtered.dropna(subset=["latitude", "longitude"]).copy()
+    if df_map.empty:
         st.info("Tidak ada titik koordinat untuk ditampilkan.")
     else:
         st.subheader("Peta Interaktif Episentrum Gempa")
-        df_map = df_filtered.copy()
         df_map["marker_size"] = df_map["magnitude"].clip(lower=0.5) * 3
 
         fig_map = px.scatter_geo(
@@ -270,6 +384,7 @@ with tab2:
             lat="latitude",
             lon="longitude",
             color="magnitude_category",
+            category_orders={"magnitude_category": avail_mag_cats},
             size="marker_size",
             hover_name="place_raw",
             hover_data={
@@ -290,12 +405,12 @@ with tab3:
     st.subheader("Searchable Data Explorer")
     search_text = st.text_input("Cari lokasi, wilayah, atau Event ID:", "")
     df_explore = df_filtered.copy()
-    if search_text:
-        s = search_text.lower()
+    if search_text.strip():
+        s = search_text.strip().lower()
         df_explore = df_explore[
-            df_explore["place_raw"].fillna("").str.lower().str.contains(s) |
-            df_explore["country_region"].fillna("").str.lower().str.contains(s) |
-            df_explore["event_id"].fillna("").str.lower().str.contains(s)
+            df_explore["place_raw"].fillna("").str.lower().str.contains(s, regex=False) |
+            df_explore["country_region"].fillna("").str.lower().str.contains(s, regex=False) |
+            df_explore["event_id"].fillna("").str.lower().str.contains(s, regex=False)
         ]
     st.write(f"Menampilkan **{len(df_explore):,}** baris data:")
     st.dataframe(df_explore, use_container_width=True, height=450)
@@ -303,4 +418,15 @@ with tab3:
 with tab4:
     st.subheader("Pipeline Run-Audit History")
     st.caption("Catatan eksekusi ETL dari tabel `pipeline_run_audit` di Supabase.")
-    st.dataframe(df_audit, use_container_width=True)
+    if df_audit.empty:
+        st.info("Belum ada riwayat eksekusi di `pipeline_run_audit`.")
+    else:
+        st.dataframe(df_audit, use_container_width=True)
+
+    st.markdown("---")
+    st.subheader("Quarantined / Rejected Records")
+    st.caption("Data anomali yang ditolak saat validasi ETL (maks. 500 terbaru dari `earthquakes_quarantine`).")
+    if df_quarantine.empty:
+        st.info("Tidak ada data karantina.")
+    else:
+        st.dataframe(df_quarantine, use_container_width=True)
