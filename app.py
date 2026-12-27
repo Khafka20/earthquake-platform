@@ -53,6 +53,14 @@ def run_query(query: str) -> pd.DataFrame:
         conn.close()
 
 
+def safe_load(loader_fn) -> pd.DataFrame:
+    """Fallback ke DataFrame kosong jika tabel opsional/summary belum terisi."""
+    try:
+        return loader_fn()
+    except Exception:
+        return pd.DataFrame()
+
+
 @st.cache_data(ttl=300)
 def load_fact_data() -> pd.DataFrame:
     query = """
@@ -84,6 +92,57 @@ def load_fact_data() -> pd.DataFrame:
 
 
 @st.cache_data(ttl=300)
+def load_agg_magnitude() -> pd.DataFrame:
+    query = """
+        SELECT
+            magnitude_category, event_count, avg_magnitude,
+            max_magnitude, avg_depth_km, tsunami_count, updated_at_utc
+        FROM agg_by_magnitude
+        ORDER BY event_count DESC;
+    """
+    return run_query(query)
+
+
+@st.cache_data(ttl=300)
+def load_agg_depth() -> pd.DataFrame:
+    query = """
+        SELECT
+            depth_category, event_count, avg_magnitude,
+            avg_depth_km, avg_significance, tsunami_count, updated_at_utc
+        FROM agg_by_depth
+        ORDER BY event_count DESC;
+    """
+    return run_query(query)
+
+
+@st.cache_data(ttl=300)
+def load_agg_utc_trend() -> pd.DataFrame:
+    query = """
+        SELECT
+            utc_date, utc_hour, event_count,
+            avg_magnitude, max_magnitude, updated_at_utc
+        FROM agg_utc_trend
+        ORDER BY utc_date ASC, utc_hour ASC;
+    """
+    df = run_query(query)
+    if not df.empty:
+        df["utc_date"] = pd.to_datetime(df["utc_date"]).dt.date
+    return df
+
+
+@st.cache_data(ttl=300)
+def load_agg_region() -> pd.DataFrame:
+    query = """
+        SELECT
+            country_region, event_count, avg_magnitude,
+            max_magnitude, avg_depth_km, tsunami_count, updated_at_utc
+        FROM agg_by_region
+        ORDER BY event_count DESC;
+    """
+    return run_query(query)
+
+
+@st.cache_data(ttl=300)
 def load_audit_data() -> pd.DataFrame:
     query = """
         SELECT
@@ -92,6 +151,19 @@ def load_audit_data() -> pd.DataFrame:
             execution_duration_sec, status, error_message, executed_at_utc
         FROM pipeline_run_audit
         ORDER BY executed_at_utc DESC;
+    """
+    return run_query(query)
+
+
+@st.cache_data(ttl=300)
+def load_quarantine_summary() -> pd.DataFrame:
+    query = """
+        SELECT
+            rejection_reason,
+            COUNT(*) AS rejected_count
+        FROM earthquakes_quarantine
+        GROUP BY rejection_reason
+        ORDER BY rejected_count DESC;
     """
     return run_query(query)
 
@@ -126,10 +198,13 @@ except Exception as e:
     st.error(f"Gagal terhubung ke Supabase: {e}")
     st.stop()
 
-try:
-    df_quarantine = load_quarantine_data()
-except Exception:
-    df_quarantine = pd.DataFrame()
+# Load summary & quarantine tables secara aman
+df_agg_mag = safe_load(load_agg_magnitude)
+df_agg_depth = safe_load(load_agg_depth)
+df_agg_trend = safe_load(load_agg_utc_trend)
+df_agg_region = safe_load(load_agg_region)
+df_quarantine_summary = safe_load(load_quarantine_summary)
+df_quarantine = safe_load(load_quarantine_data)
 
 if df_fact.empty:
     st.warning("Tabel earthquakes_fact masih kosong. Jalankan pipeline ETL Colab terlebih dahulu.")
@@ -294,13 +369,17 @@ st.markdown("---")
 # ==============================================================================
 # MULTI-VIEW TABS
 # ==============================================================================
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "📊 Overview & Tren",
     "🗺️ Peta Episentrum",
+    "⚡ Warehouse Summaries",
     "🔍 Data Explorer",
-    "🛡️ Pipeline Run History"
+    "🛡️ Pipeline Audit & QA"
 ])
 
+# ------------------------------------------------------------------------------
+# TAB 1: OVERVIEW & TREN (DINAMIS MENGIKUTI FILTER SIDEBAR)
+# ------------------------------------------------------------------------------
 with tab1:
     if df_filtered.empty:
         st.info("Tidak ada data yang cocok dengan kombinasi filter saat ini.")
@@ -371,6 +450,9 @@ with tab1:
         fig_reg.update_layout(yaxis=dict(autorange="reversed"))
         st.plotly_chart(fig_reg, use_container_width=True)
 
+# ------------------------------------------------------------------------------
+# TAB 2: PETA EPISENTRUM
+# ------------------------------------------------------------------------------
 with tab2:
     df_map = df_filtered.dropna(subset=["latitude", "longitude"]).copy()
     if df_map.empty:
@@ -401,7 +483,155 @@ with tab2:
         fig_map.update_layout(height=600)
         st.plotly_chart(fig_map, use_container_width=True)
 
+# ------------------------------------------------------------------------------
+# TAB 3: WAREHOUSE PRE-AGGREGATED SUMMARIES (4 TABEL agg_*)
+# ------------------------------------------------------------------------------
 with tab3:
+    st.subheader("Warehouse Pre-Aggregated Summary Tables")
+    st.caption(
+        "Tampilan ini membaca langsung 4 tabel agregasi di Supabase "
+        "(`agg_by_magnitude`, `agg_by_depth`, `agg_utc_trend`, `agg_by_region`) "
+        "untuk performa kueri cepat pada dataset besar (tidak terpengaruh filter sidebar)."
+    )
+
+    col_s1, col_s2 = st.columns(2)
+
+    # 1. agg_by_magnitude
+    with col_s1:
+        st.markdown("**1. Ringkasan per Kategori Magnitudo (`agg_by_magnitude`)**")
+        if df_agg_mag.empty:
+            st.info("Tabel `agg_by_magnitude` belum terisi.")
+        else:
+            mag_order = build_ordered_options(
+                df_agg_mag["magnitude_category"],
+                ["Minor", "Light", "Moderate", "Strong", "Major", "Great"]
+            )
+            fig_agg_mag = px.bar(
+                df_agg_mag,
+                x="magnitude_category",
+                y="event_count",
+                color="magnitude_category",
+                category_orders={"magnitude_category": mag_order},
+                hover_data={
+                    "avg_magnitude": ":.2f",
+                    "max_magnitude": ":.2f",
+                    "avg_depth_km": ":.1f",
+                    "tsunami_count": True
+                },
+                title="Jumlah Kejadian per Kategori Magnitudo",
+                labels={"magnitude_category": "Kategori", "event_count": "Jumlah Kejadian"}
+            )
+            st.plotly_chart(fig_agg_mag, use_container_width=True)
+            st.dataframe(df_agg_mag, use_container_width=True)
+
+    # 2. agg_by_depth
+    with col_s2:
+        st.markdown("**2. Ringkasan per Zona Kedalaman (`agg_by_depth`)**")
+        if df_agg_depth.empty:
+            st.info("Tabel `agg_by_depth` belum terisi.")
+        else:
+            depth_order = build_ordered_options(
+                df_agg_depth["depth_category"],
+                ["Shallow", "Intermediate", "Deep"]
+            )
+            fig_agg_depth = px.bar(
+                df_agg_depth,
+                x="depth_category",
+                y="event_count",
+                color="depth_category",
+                category_orders={"depth_category": depth_order},
+                hover_data={
+                    "avg_magnitude": ":.2f",
+                    "avg_depth_km": ":.1f",
+                    "avg_significance": ":.1f",
+                    "tsunami_count": True
+                },
+                title="Jumlah Kejadian per Zona Kedalaman",
+                labels={"depth_category": "Zona Kedalaman", "event_count": "Jumlah Kejadian"}
+            )
+            st.plotly_chart(fig_agg_depth, use_container_width=True)
+            st.dataframe(df_agg_depth, use_container_width=True)
+
+    st.markdown("---")
+
+    # 3. agg_utc_trend
+    st.markdown("**3. Pola Aktivitas Harian & Per Jam UTC (`agg_utc_trend`)**")
+    if df_agg_trend.empty:
+        st.info("Tabel `agg_utc_trend` belum terisi.")
+    else:
+        col_t1, col_t2 = st.columns(2)
+        with col_t1:
+            df_hourly = (
+                df_agg_trend.groupby("utc_hour", as_index=False)
+                .agg(
+                    total_events=("event_count", "sum"),
+                    avg_mag=("avg_magnitude", "mean")
+                )
+                .sort_values("utc_hour")
+            )
+            fig_hourly = px.bar(
+                df_hourly,
+                x="utc_hour",
+                y="total_events",
+                title="Distribusi Aktivitas Gempa per Jam UTC (0–23)",
+                labels={"utc_hour": "Jam (UTC)", "total_events": "Total Kejadian"},
+                hover_data={"avg_mag": ":.2f"}
+            )
+            fig_hourly.update_xaxes(dtick=1)
+            st.plotly_chart(fig_hourly, use_container_width=True)
+
+        with col_t2:
+            pivot_trend = df_agg_trend.pivot_table(
+                index="utc_date",
+                columns="utc_hour",
+                values="event_count",
+                aggfunc="sum",
+                fill_value=0
+            )
+            fig_heat = px.imshow(
+                pivot_trend,
+                aspect="auto",
+                color_continuous_scale="YlOrRd",
+                title="Heatmap Aktivitas Gempa (Tanggal vs Jam UTC)",
+                labels={"x": "Jam (UTC)", "y": "Tanggal (UTC)", "color": "Kejadian"}
+            )
+            st.plotly_chart(fig_heat, use_container_width=True)
+
+    st.markdown("---")
+
+    # 4. agg_by_region
+    st.markdown("**4. Ringkasan Wilayah Terdampak (`agg_by_region`)**")
+    if df_agg_region.empty:
+        st.info("Tabel `agg_by_region` belum terisi.")
+    else:
+        top_agg_reg = df_agg_region.head(15)
+        fig_agg_reg = px.bar(
+            top_agg_reg,
+            x="event_count",
+            y="country_region",
+            orientation="h",
+            color="avg_magnitude",
+            color_continuous_scale="Viridis",
+            hover_data={
+                "max_magnitude": ":.2f",
+                "avg_depth_km": ":.1f",
+                "tsunami_count": True
+            },
+            title="Top 15 Wilayah (Pre-Aggregated — Warna = Rata-rata Magnitudo)",
+            labels={
+                "event_count": "Jumlah Kejadian",
+                "country_region": "Wilayah",
+                "avg_magnitude": "Avg Mag"
+            }
+        )
+        fig_agg_reg.update_layout(yaxis=dict(autorange="reversed"))
+        st.plotly_chart(fig_agg_reg, use_container_width=True)
+        st.dataframe(df_agg_region, use_container_width=True, height=350)
+
+# ------------------------------------------------------------------------------
+# TAB 4: DATA EXPLORER
+# ------------------------------------------------------------------------------
+with tab4:
     st.subheader("Searchable Data Explorer")
     search_text = st.text_input("Cari lokasi, wilayah, atau Event ID:", "")
     df_explore = df_filtered.copy()
@@ -415,17 +645,50 @@ with tab3:
     st.write(f"Menampilkan **{len(df_explore):,}** baris data:")
     st.dataframe(df_explore, use_container_width=True, height=450)
 
-with tab4:
+# ------------------------------------------------------------------------------
+# TAB 5: PIPELINE AUDIT & DATA QUALITY (QUARANTINE)
+# ------------------------------------------------------------------------------
+with tab5:
     st.subheader("Pipeline Run-Audit History")
     st.caption("Catatan eksekusi ETL dari tabel `pipeline_run_audit` di Supabase.")
+
     if df_audit.empty:
         st.info("Belum ada riwayat eksekusi di `pipeline_run_audit`.")
     else:
+        latest_run = df_audit.iloc[0]
+        a1, a2, a3, a4 = st.columns(4)
+        a1.metric("Total Pipeline Runs", f"{len(df_audit):,}")
+        a2.metric("Status Run Terakhir", str(latest_run["status"]))
+        a3.metric("Clean (Run Terakhir)", f"{int(latest_run['clean_count']):,}")
+        a4.metric("Rejected (Run Terakhir)", f"{int(latest_run['rejected_count']):,}")
+
         st.dataframe(df_audit, use_container_width=True)
 
     st.markdown("---")
-    st.subheader("Quarantined / Rejected Records")
-    st.caption("Data anomali yang ditolak saat validasi ETL (maks. 500 terbaru dari `earthquakes_quarantine`).")
+    st.subheader("Data Quality: Rejection-Reason Summary")
+    st.caption("Rekapitulasi jumlah data yang ditolak per alasan validasi dari seluruh tabel `earthquakes_quarantine`.")
+
+    if df_quarantine_summary.empty:
+        st.info("Belum ada data anomali / karantina yang tercatat.")
+    else:
+        col_q1, col_q2 = st.columns([1, 1.3])
+        with col_q1:
+            st.dataframe(df_quarantine_summary, use_container_width=True)
+        with col_q2:
+            fig_rej = px.bar(
+                df_quarantine_summary,
+                x="rejected_count",
+                y="rejection_reason",
+                orientation="h",
+                title="Distribusi Alasan Penolakan (Rejection Reasons)",
+                labels={"rejected_count": "Jumlah Baris", "rejection_reason": "Alasan Penolakan"}
+            )
+            fig_rej.update_layout(yaxis=dict(autorange="reversed"))
+            st.plotly_chart(fig_rej, use_container_width=True)
+
+    st.markdown("---")
+    st.subheader("Quarantined / Rejected Records (Detail)")
+    st.caption("Detail data anomali terbaru (maks. 500 baris dari `earthquakes_quarantine`).")
     if df_quarantine.empty:
         st.info("Tidak ada data karantina.")
     else:
